@@ -1,13 +1,68 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ResponsiveContainer, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, Legend,
   BarChart, Bar, LineChart, Line,
 } from 'recharts';
 import WorldMap from './WorldMap';
 import {
-  BRAND, REGIONS, REGION_COLORS, CATEGORIES, AIRPORTS, STATUS, STATUS_KEYS, END_DATE,
-  computeModel, computeAirport, fmtMoney, fmtMoneyFull, fmtInt, fmtPct, fmtDate,
+  BRAND, REGIONS, REGION_COLORS, CATEGORIES, STATUS, STATUS_KEYS,
+  fetchDashboard, fetchAirport, postMove, fmtMoney, fmtMoneyFull, fmtInt, fmtPct, fmtDate,
 } from './data';
+
+// Re-fetches whenever deps change; keeps the previous data on screen while loading.
+function useApi(fn, deps) {
+  const [state, setState] = useState({ data: null, error: null, loading: true });
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    setState((s) => ({ ...s, loading: true }));
+    fn()
+      .then((data) => alive && setState({ data, error: null, loading: false }))
+      .catch((error) => alive && setState((s) => ({ ...s, error, loading: false })));
+    return () => { alive = false; };
+  }, [...deps, tick]); // eslint-disable-line react-hooks/exhaustive-deps
+  const reload = useCallback(() => setTick((t) => t + 1), []);
+  return { ...state, reload };
+}
+
+function MoveForm({ airport, products, onDone }) {
+  const [sku, setSku] = useState(products[0]?.product.sku);
+  const [units, setUnits] = useState(1);
+  const [key, setKey] = useState(() => localStorage.getItem('adminKey') || '');
+  const [msg, setMsg] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const send = async (type) => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      localStorage.setItem('adminKey', key);
+      const r = await postMove(type, { airport, sku, units: Number(units) }, key);
+      setMsg({ ok: true, text: `${type === 'sale' ? 'Vente' : 'Réception'} enregistrée · stock ${fmtInt(r.stock)} · ${STATUS[r.status].label}` });
+      onDone();
+    } catch (e) {
+      setMsg({ ok: false, text: e.message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card">
+      <div className="card-head"><h2>Saisie terrain (écrit dans Firestore via Cloud Function)</h2></div>
+      <div className="row wrap">
+        <select value={sku} onChange={(e) => setSku(e.target.value)}>
+          {products.map((p) => <option key={p.product.sku} value={p.product.sku}>{p.product.name}</option>)}
+        </select>
+        <input className="qty" type="number" min="1" value={units} onChange={(e) => setUnits(e.target.value)} />
+        <input className="search" type="password" placeholder="Clé admin" value={key} onChange={(e) => setKey(e.target.value)} />
+        <button className="btn" disabled={busy} onClick={() => send('sale')}>Enregistrer une vente</button>
+        <button className="btn" disabled={busy} onClick={() => send('restock')}>Réception marchandise</button>
+      </div>
+      {msg && <div className={`small ${msg.ok ? 'ok-txt' : 'warn-txt'}`} style={{ marginTop: 8 }}>{msg.text}</div>}
+    </div>
+  );
+}
 
 const PERIODS = [7, 30, 90];
 const GRID = '#e7e7e7';
@@ -224,8 +279,10 @@ function Alerts({ m, onAirport }) {
   );
 }
 
-function AirportDetail({ code, setCode, period, category }) {
-  const d = useMemo(() => computeAirport(code, period, category), [code, period, category]);
+function AirportDetail({ code, setCode, period, category, allAirports, onChanged }) {
+  const { data: d, error, reload } = useApi(() => fetchAirport(code, period, category), [code, period, category]);
+  if (error && !d) return <div className="card warn-txt">Erreur : {error.message}</div>;
+  if (!d) return <div className="card muted">Chargement…</div>;
   const alerts = d.products.filter((p) => p.status !== 'ok').length;
   const ruptures = d.products.filter((p) => p.status === 'rupture').length;
 
@@ -239,7 +296,7 @@ function AirportDetail({ code, setCode, period, category }) {
         <select value={code} onChange={(e) => setCode(e.target.value)}>
           {REGIONS.map((r) => (
             <optgroup key={r} label={r}>
-              {AIRPORTS.filter((a) => a.region === r).map((a) => <option key={a.code} value={a.code}>{a.code} · {a.name}</option>)}
+              {allAirports.filter((a) => a.region === r).map((a) => <option key={a.code} value={a.code}>{a.code} · {a.name}</option>)}
             </optgroup>
           ))}
         </select>
@@ -264,6 +321,8 @@ function AirportDetail({ code, setCode, period, category }) {
           </LineChart>
         </ResponsiveContainer>
       </div>
+
+      <MoveForm airport={code} products={d.products} onDone={() => { reload(); onChanged(); }} />
 
       <div className="card">
         <div className="card-head"><h2>Stock et ventes par référence</h2></div>
@@ -304,7 +363,7 @@ export default function App() {
   const [category, setCategory] = useState('all');
   const [airport, setAirport] = useState('CDG');
 
-  const m = useMemo(() => computeModel(period, region, category), [period, region, category]);
+  const { data: m, error, loading, reload } = useApi(() => fetchDashboard(period, region, category), [period, region, category]);
   const openAirport = (code) => { setAirport(code); setTab('airport'); window.scrollTo(0, 0); };
 
   return (
@@ -320,11 +379,13 @@ export default function App() {
         <nav className="tabs">
           <button className={tab === 'overview' ? 'on' : ''} onClick={() => setTab('overview')}>Vue globale</button>
           <button className={tab === 'alerts' ? 'on' : ''} onClick={() => setTab('alerts')}>
-            Alertes stock <span className="count">{m.counts.rupture + m.counts.critique}</span>
+            Alertes stock {m && <span className="count">{m.counts.rupture + m.counts.critique}</span>}
           </button>
           <button className={tab === 'airport' ? 'on' : ''} onClick={() => setTab('airport')}>Détail aéroport</button>
         </nav>
-        <div className="muted small updated">Données au {END_DATE.toLocaleDateString('fr-FR')} · 08:00 UTC</div>
+        <div className="muted small updated">
+          {loading ? 'Mise à jour…' : m ? `Données Firestore au ${m.dataDate.toLocaleDateString('fr-FR')}` : ''}
+        </div>
       </header>
 
       <div className="filters">
@@ -345,10 +406,15 @@ export default function App() {
         </select>
       </div>
 
-      <main>
-        {tab === 'overview' && <Overview m={m} period={period} onAirport={openAirport} />}
-        {tab === 'alerts' && <Alerts m={m} onAirport={openAirport} />}
-        {tab === 'airport' && <AirportDetail code={airport} setCode={setAirport} period={period} category={category} />}
+      <main className={loading && m ? 'stale' : ''}>
+        {error && !m && <div className="card warn-txt">Impossible de charger les données : {error.message}</div>}
+        {!m && !error && <div className="card muted">Chargement des données…</div>}
+        {m && tab === 'overview' && <Overview m={m} period={period} onAirport={openAirport} />}
+        {m && tab === 'alerts' && <Alerts m={m} onAirport={openAirport} />}
+        {m && tab === 'airport' && (
+          <AirportDetail code={airport} setCode={setAirport} period={period} category={category}
+            allAirports={m.allAirports} onChanged={reload} />
+        )}
       </main>
 
       <footer className="muted small">Démo · données fictives · marque fictive</footer>
